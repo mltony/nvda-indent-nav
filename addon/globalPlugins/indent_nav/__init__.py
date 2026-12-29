@@ -13,16 +13,21 @@
 
 import addonHandler
 import api
-from appModules.devenv import VsWpfTextViewTextInfo
-from compoundDocuments import CompoundTextInfo
+try:
+    from appModules.devenv import VsWpfTextViewTextInfo
+except (ImportError, ModuleNotFoundError, OSError):
+    VsWpfTextViewTextInfo = ()
+try:
+    from compoundDocuments import CompoundTextInfo
+except (ImportError, ModuleNotFoundError, OSError):
+    CompoundTextInfo = ()
 import controlTypes
 import config
-from NVDAObjects.IAccessible.chromium import ChromeVBufTextInfo
 
 try:
     from config.configFlags import ReportLineIndentation
 except (ImportError, ModuleNotFoundError):
-    pass
+    ReportLineIndentation = None
 import core
 import ctypes
 from enum import Enum, auto
@@ -35,10 +40,10 @@ import inputCore
 import json
 import keyboardHandler
 from logHandler import log
-import NVDAHelper
-from NVDAObjects.IAccessible import IAccessible
-from NVDAObjects.IAccessible import IA2TextTextInfo
-from NVDAObjects.IAccessible.ia2TextMozilla import MozillaCompoundTextInfo
+try:
+    import NVDAHelper
+except (ImportError, ModuleNotFoundError, OSError):
+    NVDAHelper = None
 from NVDAObjects import NVDAObject, NVDAObjectTextInfo
 import operator
 import os
@@ -46,9 +51,11 @@ import queue
 import re
 import scriptHandler
 from scriptHandler import script
+import socket
 import speech
 import struct
 import subprocess
+import sys
 import textInfos
 from textInfos import UNIT_CHARACTER
 from textInfos.offsets import OffsetsTextInfo
@@ -59,12 +66,35 @@ from typing import Tuple
 import ui
 from utils.displayString import DisplayStringIntEnum
 import versionInfo
+import webbrowser
 import winUser
 import wx
 import dataclasses
 from . import textUtils
 import bisect
 import weakref
+
+IS_WINDOWS = sys.platform == "win32"
+
+
+def openUrl(url: str) -> None:
+    if IS_WINDOWS and hasattr(os, "startfile"):
+        os.startfile(url)
+        return
+    try:
+        from linuxPlatform import xdg
+        xdg.openWithDefaultApplication(url)
+    except Exception:
+        try:
+            subprocess.Popen(
+                ["xdg-open", url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            webbrowser.open(url)
 
 try:
     ROLE_EDITABLETEXT = controlTypes.ROLE_EDITABLETEXT
@@ -564,7 +594,7 @@ class SettingsDialog(SettingsPanel):
         sizer=wx.BoxSizer(wx.HORIZONTAL)
         # Translators: volume of crackling slider
         label=wx.StaticText(self,wx.ID_ANY,label=_("Crackling volume"))
-        slider=wx.Slider(self, wx.NewId(), minValue=0,maxValue=100)
+        slider=wx.Slider(self, wx.ID_ANY, minValue=0,maxValue=100)
         slider.SetValue(getConfig("crackleVolume"))
         sizer.Add(label)
         sizer.Add(slider)
@@ -575,7 +605,7 @@ class SettingsDialog(SettingsPanel):
         sizer=wx.BoxSizer(wx.HORIZONTAL)
         # Translators: End of document chime volume
         label=wx.StaticText(self,wx.ID_ANY,label=_("Volume of chime when no more sentences available"))
-        slider=wx.Slider(self, wx.NewId(), minValue=0,maxValue=100)
+        slider=wx.Slider(self, wx.ID_ANY, minValue=0,maxValue=100)
         slider.SetValue(getConfig("noNextTextChimeVolume"))
         sizer.Add(label)
         sizer.Add(slider)
@@ -622,7 +652,7 @@ class SettingsDialog(SettingsPanel):
 
     def onLearn(self, evt):
         url = "https://marketplace.visualstudio.com/items?itemName=TonyMalykh.nvda-indent-nav-accessibility"
-        os.startfile(url)
+        openUrl(url)
         
     def isValid(self) -> bool:
         clutterRegex = self.clutterRegexEdit.Value
@@ -876,16 +906,21 @@ class QuickFindSettingsDialog(SettingsPanel):
 
     def OnRemoveClick(self,evt):
         bookmarks = list(self.bookmarks)
-        deletedIds = []
+        deletedIndices = []
         index=self.bookmarksList.GetFirstSelected()
         while index>=0:
+            deletedIndices.append(index)
+            index=self.bookmarksList.GetNextSelected(index)
+        deletedIds = []
+        for index in reversed(deletedIndices):
             self.bookmarksList.DeleteItem(index)
             deletedIds.append(bookmarks[index].id)
             del bookmarks[index]
-            index=self.bookmarksList.GetNextSelected(index)
-        for bookmark in bookmarkss:
+        for bookmark in bookmarks:
             if bookmark.parentId in deletedIds:
                 bookmark.parentId = 0
+        self.bookmarks = bookmarks
+        self.bookmarksList.ItemCount = len(self.bookmarks)
         self.bookmarksList.SetFocus()
 
     def OnMoveClick(self,evt, increment):
@@ -936,8 +971,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
     def terminate(self):
         self.restoreHooks()
-        gui.settingsDialogs.NVDASettingsDialog.categoryClasses.remove(SettingsDialog)
-        gui.settingsDialogs.NVDASettingsDialog.categoryClasses.remove(QuickFindSettingsDialog)
+        for panel in (SettingsDialog, QuickFindSettingsDialog):
+            if panel in gui.settingsDialogs.NVDASettingsDialog.categoryClasses:
+                gui.settingsDialogs.NVDASettingsDialog.categoryClasses.remove(panel)
 
     def createMenu(self):
         gui.settingsDialogs.NVDASettingsDialog.categoryClasses.append(SettingsDialog)
@@ -954,20 +990,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 
     def chooseNVDAObjectOverlayClasses (self, obj, clsList):
-        try:
-            obj.windowClassName
-        except AttributeError:
-            return
-        if obj.windowClassName == u'Scintilla':
+        windowClassName = getattr(obj, "windowClassName", None)
+        if windowClassName in (u'Scintilla', u"AkelEditW", u"RichEditD2DPT"):
             clsList.append(EditableIndentNav)
             return
-        if obj.windowClassName == u"AkelEditW":
-            clsList.append(EditableIndentNav)
-            return
-        if obj.windowClassName == u"RichEditD2DPT":
-            clsList.append(EditableIndentNav)
-            return
-        if obj.role == ROLE_EDITABLETEXT:
+        if obj.role == ROLE_EDITABLETEXT or any(cls.__name__ == "MonacoEditor" for cls in clsList):
             clsList.append(EditableIndentNav)
             return
 
@@ -976,7 +1003,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         focus = api.getFocusObject()
         if not isinstance(focus, EditableIndentNav):
             focus = None
-        toggleState = winUser.getKeyState(gesture.vkCode) & 1
+        try:
+            toggleState = winUser.getKeyState(gesture.vkCode) & 1
+        except Exception:
+            toggleState = 0
         if toggleState:
             ui.message(_("Please turn off num lock in order to toggle IndentNav"))
             return
@@ -1009,16 +1039,21 @@ class Beeper:
 
 
     def fancyCrackle(self, levels, volume):
+        if not tones.player or not levels or NVDAHelper is None:
+            return
+        localLib = getattr(NVDAHelper, "localLib", None)
+        if localLib is None:
+            return
         levels = self.uniformSample(levels, self.MAX_BEEP_COUNT )
         beepLen = self.BEEP_LEN
         pauseLen = self.PAUSE_LEN
-        pauseBufSize = NVDAHelper.localLib.generateBeep(None,self.BASE_FREQ,pauseLen,0, 0)
-        beepBufSizes = [NVDAHelper.localLib.generateBeep(None,self.getPitch(l), beepLen, volume, volume) for l in levels]
+        pauseBufSize = localLib.generateBeep(None,self.BASE_FREQ,pauseLen,0, 0)
+        beepBufSizes = [localLib.generateBeep(None,self.getPitch(l), beepLen, volume, volume) for l in levels]
         bufSize = sum(beepBufSizes) + len(levels) * pauseBufSize
         buf = ctypes.create_string_buffer(bufSize)
         bufPtr = 0
         for l in levels:
-            bufPtr += NVDAHelper.localLib.generateBeep(
+            bufPtr += localLib.generateBeep(
                 ctypes.cast(ctypes.byref(buf, bufPtr), ctypes.POINTER(ctypes.c_char)),
                 self.getPitch(l), beepLen, volume, volume)
             bufPtr += pauseBufSize # add a short pause
@@ -1046,10 +1081,19 @@ class Beeper:
         return result
 
     def fancyBeep(self, chord, length, left=10, right=10):
+        if not tones.player or NVDAHelper is None:
+            return
+        localLib = getattr(NVDAHelper, "localLib", None)
+        if localLib is None:
+            return
         beepLen = length
         freqs = self.getChordFrequencies(chord)
+        if not freqs:
+            return
         intSize = 8 # bytes
-        bufSize = max([NVDAHelper.localLib.generateBeep(None,freq, beepLen, right, left) for freq in freqs])
+        bufSize = max([localLib.generateBeep(None,freq, beepLen, right, left) for freq in freqs])
+        if bufSize <= 0:
+            return
         if bufSize % intSize != 0:
             bufSize += intSize
             bufSize -= (bufSize % intSize)
@@ -1058,7 +1102,7 @@ class Beeper:
         result = [0] * (bufSize//intSize)
         for freq in freqs:
             buf = ctypes.create_string_buffer(bufSize)
-            NVDAHelper.localLib.generateBeep(buf, freq, beepLen, right, left)
+            localLib.generateBeep(buf, freq, beepLen, right, left)
             bytes = bytearray(buf)
             unpacked = struct.unpack("<%dQ" % (bufSize // intSize), bytes)
             result = map(operator.add, result, unpacked)
@@ -1226,9 +1270,43 @@ class FastLineManagerV2:
 
 
 def installVSCodeExtension():
-    cmd = f'cmd /k code --install-extension TonyMalykh.nvda-indent-nav-accessibility'
-    def doInstall():
-        os.system(cmd)
+    if IS_WINDOWS:
+        cmd = 'cmd /k code --install-extension TonyMalykh.nvda-indent-nav-accessibility'
+        def doInstall():
+            os.system(cmd)
+    else:
+        def doInstall():
+            try:
+                result = subprocess.run(
+                    ["code", "--install-extension", "TonyMalykh.nvda-indent-nav-accessibility"],
+                    capture_output=True,
+                    text=True,
+                )
+                output = (result.stdout or result.stderr or "").strip()
+                if result.returncode == 0:
+                    msg = _("VSCode extension installed successfully.")
+                    if output:
+                        msg += f"\n\n{output}"
+                    wx.CallAfter(gui.messageBox, msg, _("Information"), wx.OK | wx.ICON_INFORMATION)
+                else:
+                    msg = _("Failed to install VSCode extension (exit code %d).") % result.returncode
+                    if output:
+                        msg += f"\n\n{output}"
+                    wx.CallAfter(gui.messageBox, msg, _("Error"), wx.OK | wx.ICON_ERROR)
+            except FileNotFoundError:
+                wx.CallAfter(
+                    gui.messageBox,
+                    _("Could not find 'code' command in PATH. Please install the extension manually."),
+                    _("Error"),
+                    wx.OK | wx.ICON_ERROR,
+                )
+            except Exception as e:
+                wx.CallAfter(
+                    gui.messageBox,
+                    _("Failed to install VSCode extension: %s") % str(e),
+                    _("Error"),
+                    wx.OK | wx.ICON_ERROR,
+                )
 
     threading.Thread(
         name="IndentNav VSCode extension installer thread",
@@ -1250,12 +1328,33 @@ class PiperResponse:
     response: dict
 
 
+VSCODE_BRIDGE_PREFIX = "VSCodeIndentNavBridge"
+
+
+def _getLinuxPipeDirs():
+    dirs = []
+    runtimeDir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtimeDir and os.path.isdir(runtimeDir):
+        dirs.append(runtimeDir)
+    if os.path.isdir("/tmp") and "/tmp" not in dirs:
+        dirs.append("/tmp")
+    return dirs
+
+
 class VSCodePiper(threading.Thread):
-    def __init__(self, pid):
+    def __init__(self, pid, socketPath=None):
         super().__init__(name=f"IndentNav Piper thread for pid={pid}")
         self.pid = pid
-        pipeName = r"\\.\pipe\VSCodeIndentNavBridge" + str(pid)
-        self.f = open(pipeName, 'rb+', buffering=0)
+        self._sock = None
+        if IS_WINDOWS:
+            pipeName = "\\\\.\\pipe\\" + VSCODE_BRIDGE_PREFIX + str(pid)
+            self.f = open(pipeName, 'rb+', buffering=0)
+        else:
+            if socketPath is None:
+                socketPath = os.path.join("/tmp", VSCODE_BRIDGE_PREFIX + str(pid))
+            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._sock.connect(socketPath)
+            self.f = self._sock.makefile('rwb', buffering=0)
         self.inputQueue  = queue.Queue()
         self.closed = False
         self.start()
@@ -1265,41 +1364,52 @@ class VSCodePiper(threading.Thread):
         buffer = b''
         CHUNK = 2**20
         messageLength = -1
-        while not self.closed:
-            request = self.inputQueue.get(True)
-            if request.shutdownRequested:
-                self.closed = True
-                return
-            while True:
-                messageBytes = self.f.read(CHUNK)
-                if not messageBytes:
+        try:
+            while not self.closed:
+                request = self.inputQueue.get(True)
+                if request.shutdownRequested:
                     self.closed = True
-                    request.outputQueue.put(PiperResponse(
-                        pid=self.pid,
-                        response={
-                            "error": f"Named pipe for pid={pid} closed unexpectedly",
-                        },
-                    ))
                     return
-                buffer += messageBytes
-                if messageLength == -1 and len(buffer) >= 4:
-                    messageLength = struct.unpack('I', buffer[:4])[0]
-                    buffer = buffer[4:]
-                if messageLength != -1 and len(buffer) >= messageLength:
-                    s = buffer[:messageLength].decode('utf-8')
-                    buffer = buffer[messageLength:]
-                    messageLength = -1
-                    try:
-                        response = json.loads(s)
-                    except json.decoder.JSONDecodeError as e:
-                        response = {
-                            'error': str(e)
-                        }
-                    request.outputQueue.put(PiperResponse(
-                        pid=self.pid,
-                        response=response,
-                    ))
-                    break
+                while True:
+                    messageBytes = self.f.read(CHUNK)
+                    if not messageBytes:
+                        self.closed = True
+                        request.outputQueue.put(PiperResponse(
+                            pid=self.pid,
+                            response={
+                                "error": f"Named pipe for pid={self.pid} closed unexpectedly",
+                            },
+                        ))
+                        return
+                    buffer += messageBytes
+                    if messageLength == -1 and len(buffer) >= 4:
+                        messageLength = struct.unpack('I', buffer[:4])[0]
+                        buffer = buffer[4:]
+                    if messageLength != -1 and len(buffer) >= messageLength:
+                        s = buffer[:messageLength].decode('utf-8')
+                        buffer = buffer[messageLength:]
+                        messageLength = -1
+                        try:
+                            response = json.loads(s)
+                        except json.decoder.JSONDecodeError as e:
+                            response = {
+                                'error': str(e)
+                            }
+                        request.outputQueue.put(PiperResponse(
+                            pid=self.pid,
+                            response=response,
+                        ))
+                        break
+        finally:
+            try:
+                self.f.close()
+            except OSError:
+                pass
+            if self._sock is not None:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
 
     def get(self):
         TIMEOUT = 1 #second
@@ -1382,27 +1492,45 @@ class VSCodePiper(threading.Thread):
 
 def updatePipers():
     global namedPipesCache
-    PIPE_DIR = r"\\.\pipe"
-    PIPE_PREFIX = "VSCodeIndentNavBridge"
-    piperPids = []
-    for s in os.listdir(PIPE_DIR):
-        if s.startswith(PIPE_PREFIX):
+    piperSockets = {}
+    if IS_WINDOWS:
+        PIPE_DIR = r"\\.\pipe"
+        try:
+            entries = os.listdir(PIPE_DIR)
+        except OSError:
+            entries = []
+        for s in entries:
+            if s.startswith(VSCODE_BRIDGE_PREFIX):
+                try:
+                    pid = int(s[len(VSCODE_BRIDGE_PREFIX):])
+                except ValueError:
+                    continue
+                piperSockets[pid] = os.path.join(PIPE_DIR, s)
+    else:
+        for pipeDir in _getLinuxPipeDirs():
             try:
-                pid = int(s[len(PIPE_PREFIX):])
-            except ValueError:
+                entries = os.listdir(pipeDir)
+            except OSError:
                 continue
-            piperPids.append(pid)
+            for s in entries:
+                if s.startswith(VSCODE_BRIDGE_PREFIX):
+                    try:
+                        pid = int(s[len(VSCODE_BRIDGE_PREFIX):])
+                    except ValueError:
+                        continue
+                    piperSockets[pid] = os.path.join(pipeDir, s)
     pidsToRemove = []
     for pid, piper in namedPipesCache.items():
-        if pid not in piperPids or piper.closed:
+        if pid not in piperSockets or piper.closed:
             piper.join()
             pidsToRemove.append(pid)
-    namedPipesCache = {k: v for k, v in namedPipesCache.items() if k in pidsToRemove}
-    for pid in [pid for pid in piperPids if pid not in namedPipesCache]:
-        try:
-            namedPipesCache[pid] = VSCodePiper(pid)
-        except FileNotFoundError:
-            continue
+    namedPipesCache = {k: v for k, v in namedPipesCache.items() if k not in pidsToRemove}
+    for pid, socketPath in piperSockets.items():
+        if pid not in namedPipesCache:
+            try:
+                namedPipesCache[pid] = VSCodePiper(pid, socketPath=socketPath)
+            except (FileNotFoundError, OSError):
+                continue
 
 def findActivePiper():
     q = queue.Queue()
@@ -1439,11 +1567,15 @@ def findActivePiper():
 def getPiperForFocus():
     global HWND_TO_PID
     focus = api.getFocusObject()
-    hwnd = focus.windowHandle
+    hwnd = getattr(focus, "windowHandle", None)
+    if hwnd is None:
+        node = getattr(focus, "node", None)
+        hwnd = getattr(node, "key", None) or id(focus)
     try:
-        piperPid =HWND_TO_PID[hwnd]
+        piperPid = HWND_TO_PID[hwnd]
         piper = namedPipesCache[piperPid]
-        return piper
+        if not piper.closed:
+            return piper
     except KeyError:
         pass
     updatePipers()
@@ -1559,7 +1691,7 @@ class VSCodeRequestDialog(wx.Dialog):
 
     def onLearn(self, evt):
         url = "https://marketplace.visualstudio.com/items?itemName=TonyMalykh.nvda-indent-nav-accessibility"
-        os.startfile(url)
+        openUrl(url)
         self.onClose(None)
 
     def onLegacy(self, evt):
@@ -1581,7 +1713,7 @@ def isVSCodeMainEditor(obj):
         return False
     def findLandmark(obj):
         simpleParent = obj.simpleParent
-        if simpleParent.role == controlTypes.Role.LANDMARK:
+        if simpleParent is not None and simpleParent.role == controlTypes.Role.LANDMARK:
             return simpleParent
         while True:
             obj = obj.parent
@@ -1593,10 +1725,11 @@ def isVSCodeMainEditor(obj):
     landmark = findLandmark(obj)
     if landmark is None:
         return False
-    try:
-        return landmark.IA2Attributes['id'] == 'workbench.parts.editor'
-    except (KeyError, AttributeError):
-        return False
+    for attrName in ("IA2Attributes", "atspiAttributes"):
+        attrs = getattr(landmark, attrName, None)
+        if isinstance(attrs, dict) and attrs.get("id") == "workbench.parts.editor":
+            return True
+    return False
 
 
 def moveToCodepointOffset(
@@ -1792,17 +1925,24 @@ def moveToCodepointOffset(
 
 def ephemeralCopyToClip(text: str):
     """
-    Copies string to clipboard without leaving an entry in clipboard history.
+    Copies string to clipboard without leaving an entry in clipboard history on Windows.
+    On Linux/Linda, delegates to api.copyToClip (supports X11 and Wayland).
     """
-    with winUser.openClipboard(gui.mainFrame.Handle):
-        winUser.emptyClipboard()
-        winUser.setClipboardData(winUser.CF_UNICODETEXT, text)
-        ephemeralFormat = ctypes.windll.user32.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
-        ctypes.windll.user32.SetClipboardData(ephemeralFormat,None)
+    if IS_WINDOWS and hasattr(winUser, "openClipboard") and hasattr(ctypes, "windll"):
+        with winUser.openClipboard(gui.mainFrame.Handle):
+            winUser.emptyClipboard()
+            winUser.setClipboardData(winUser.CF_UNICODETEXT, text)
+            ephemeralFormat = ctypes.windll.user32.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
+            ctypes.windll.user32.SetClipboardData(ephemeralFormat,None)
+    else:
+        api.copyToClip(text)
 
 class BackupClipboard:
     def __init__(self, text):
-        self.backup = api.getClipData()
+        try:
+            self.backup = api.getClipData()
+        except Exception:
+            self.backup = None
         self.text = text
     def __enter__(self):
         ephemeralCopyToClip(self.text)
@@ -1810,7 +1950,8 @@ class BackupClipboard:
     def __exit__(self, *args, **kwargs):
         core.callLater(300, self.restore)
     def restore(self):
-        ephemeralCopyToClip(self.backup)
+        if self.backup is not None:
+            ephemeralCopyToClip(self.backup)
 
 class EditableIndentNav(NVDAObject):
     scriptCategory = _("IndentNav")
@@ -1834,7 +1975,7 @@ class EditableIndentNav(NVDAObject):
         return [self.getIndentLevel(line) for line in lines]
 
     def isReportIndentWithTones(self):
-        if BUILD_YEAR >= 2023:
+        if ReportLineIndentation is not None:
             return config.conf["documentFormatting"]["reportLineIndentation"] >= ReportLineIndentation.TONES
         return config.conf["documentFormatting"]["reportLineIndentationWithTones"]
 
@@ -2192,9 +2333,17 @@ class EditableIndentNav(NVDAObject):
             pass
         try:
             productName = self.appModule.productName or ""
+            appName = getattr(self.appModule, "appName", "") or ""
+            lowerProduct = productName.lower()
+            lowerApp = appName.lower()
+            linuxNames = ("code", "code-oss", "code-insiders", "codium", "vscodium", "cursor")
             return (
                 productName.startswith("Visual Studio Code")
                 or productName.startswith("Cursor")
+                or lowerProduct in linuxNames
+                or lowerProduct.startswith("code-")
+                or lowerApp in linuxNames
+                or lowerApp.startswith("code-")
             )
         except (AttributeError, NameError, RuntimeError):
             return False
@@ -2228,7 +2377,7 @@ class EditableIndentNav(NVDAObject):
         piper = self.getPiper()
         if piper is not None:
             return VSCodeTextInfo(self, position)
-        if allowPlainTextInfoInVSCode:
+        if allowPlainTextInfoInVSCode or not IS_WINDOWS:
             return self.makeTextInfo(position)
         return None
 

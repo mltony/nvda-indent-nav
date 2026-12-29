@@ -6,6 +6,7 @@ manifest.ini
 *.mo
 *.pot
 *.py[co]
+*.abi3.so
 *.nvda-addon
 .sconsign.dblite
 /[0-9]*.[0-9]*.[0-9]*.json

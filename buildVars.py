@@ -48,6 +48,8 @@ Also while editing source code in many programming languages, it allows to jump 
 	"addon_license": "GPL-2.0",
 	# URL for the license document the ad-on is licensed under
 	"addon_licenseURL": "https://www.gnu.org/licenses/gpl-2.0.html",
+	# Platforms supported by this add-on (required by Linda on Linux)
+	"addon_platforms": "windows, linux",
 }
 
 # Define the python files that are the sources of your add-on.

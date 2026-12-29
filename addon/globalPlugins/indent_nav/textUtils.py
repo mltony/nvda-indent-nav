@@ -123,7 +123,8 @@ class WideStringOffsetConverter(OffsetConverter):
 	"""
 
 	_encoding: str = WCHAR_ENCODING
-	_bytesPerIndex: int = ctypes.sizeof(ctypes.c_wchar)
+	# UTF-16 code units are always 2 bytes; ctypes.c_wchar is 4 bytes (UTF-32) on Linux.
+	_bytesPerIndex: int = ctypes.sizeof(ctypes.c_uint16)
 
 	def __init__(self, text: str):
 		super().__init__(text)
