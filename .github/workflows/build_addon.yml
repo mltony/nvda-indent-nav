@@ -37,6 +37,9 @@ jobs:
     - name: Code checks
       run: export SKIP=no-commit-to-branch; pre-commit run --all
 
+    - name: Build Linux line splitter (abi3)
+      run: ./IndentNavLineSplitter/build_linux.sh
+
     - name: building addon
       run: scons && scons pot
 
