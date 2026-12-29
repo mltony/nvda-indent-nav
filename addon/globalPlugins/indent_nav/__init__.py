@@ -1003,18 +1003,18 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
         focus = api.getFocusObject()
         if not isinstance(focus, EditableIndentNav):
             focus = None
-        try:
-            toggleState = winUser.getKeyState(gesture.vkCode) & 1
-        except Exception:
-            toggleState = 0
-        if toggleState:
-            ui.message(_("Please turn off num lock in order to toggle IndentNav"))
-            return
         if gesture.mainKeyName == 'numLock':
-            # Something wrong happens with num lock state, where NVDA reports is as not changed, whereas Windows treats it as changed. This is the workaround:
-            nl = keyboardHandler.KeyboardInputGesture.fromName("numLock")
-            nl.send()
-            nl.send()
+            toggleState, restoreNumLock = self._getNumLockStateAndRestorer(gesture)
+            if restoreNumLock is not None:
+                restoreNumLock()
+            if toggleState:
+                ui.message(_("Please turn off num lock in order to toggle IndentNav"))
+                return
+            if IS_WINDOWS:
+                # Something wrong happens with num lock state, where NVDA reports is as not changed, whereas Windows treats it as changed. This is the workaround:
+                nl = keyboardHandler.KeyboardInputGesture.fromName("numLock")
+                nl.send()
+                nl.send()
         enabled = getConfig("enabled")
         enabled = not enabled
         setConfig("enabled", enabled)
@@ -1024,6 +1024,105 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
             msg = _("Disabled IndentNav")
         ui.message(msg)
         updateKeyMaps()
+
+    @staticmethod
+    def _getNumLockStateAndRestorer(gesture):
+        """Return (wasOn, restoreFn).
+
+        On Windows, restoreFn is None (caller uses the existing nl.send() workaround).
+        On Linda's X11KeySource, keyState(vkCode) returns int(not _locksHeld[vkCode])
+        while the lock key is held down, and the X server toggles NumLock itself even
+        when alt+numLock is consumed. Reading _locksHeld[vkCode] gives the pre-press
+        state, and restoreFn restores NUM_LOCK_MASK via X11KeySource._setLock after
+        release.
+        On Linda's Wayland KernelKeySource, if gesture._linuxKeyEvent.reachedApplication
+        is True, the key was passed to the compositor and kernel._locks was already
+        XOR'd by _passed/_passedOn — so the pre-press state is inverted and we restore
+        via KernelKeySource._tapNumLock (silent injected tap) after release. If
+        reachedApplication is False, the lock never changed and no restore is needed.
+        """
+        vkCode = gesture.vkCode
+        if IS_WINDOWS:
+            return bool(winUser.getKeyState(vkCode) & 1), None
+        event = getattr(gesture, "_linuxKeyEvent", None)
+        reached = bool(event is not None and getattr(event, "reachedApplication", False))
+        try:
+            from linuxPlatform import inputHook
+            source = getattr(inputHook, "_source", None)
+            if source is not None:
+                kernel = getattr(source, "_kernel", None)
+                isKernel = bool(getattr(source, "_isKernel", False))
+                if isKernel and kernel is not None and getattr(kernel, "isHolding", True):
+                    currentOn = bool(kernel.keyState(vkCode) & 1)
+                    if not reached:
+                        return currentOn, None
+                    wasOn = not currentOn
+
+                    def restoreWayland():
+                        post = getattr(kernel, "_post", None)
+                        tapNumLock = getattr(kernel, "_tapNumLock", None)
+                        if not callable(post) or not callable(tapNumLock):
+                            return
+                        try:
+                            from linuxPlatform.keys.keydClient import LOCK_NUM
+                        except Exception:
+                            LOCK_NUM = 2
+
+                        def waitAndTap(remaining=100):
+                            try:
+                                down = bool(winUser.getKeyState(vkCode) & 0x8000)
+                            except Exception:
+                                down = False
+                            if down and remaining > 0:
+                                core.callLater(20, waitAndTap, remaining - 1)
+                                return
+
+                            def doRestore():
+                                try:
+                                    if bool(getattr(kernel, "_locks", 0) & LOCK_NUM) != wasOn:
+                                        tapNumLock()
+                                except Exception:
+                                    pass
+
+                            post(doRestore)
+
+                        core.callLater(20, waitAndTap)
+
+                    return wasOn, restoreWayland
+
+                x11Source = getattr(source, "_x", source)
+                locksHeld = getattr(x11Source, "_locksHeld", None)
+                if isinstance(locksHeld, dict) and vkCode in locksHeld:
+                    wasOn = bool(locksHeld[vkCode])
+
+                    def restoreX11():
+                        post = getattr(x11Source, "_post", None)
+                        setLock = getattr(x11Source, "_setLock", None)
+                        if not callable(post) or not callable(setLock):
+                            return
+                        try:
+                            from linuxPlatform.keys.x11 import NUM_LOCK_MASK
+                        except Exception:
+                            NUM_LOCK_MASK = 16  # X.Mod2Mask
+
+                        def waitAndRestore(remaining=100):
+                            held = getattr(x11Source, "_locksHeld", None)
+                            stillDown = isinstance(held, dict) and vkCode in held
+                            if stillDown and remaining > 0:
+                                core.callLater(20, waitAndRestore, remaining - 1)
+                                return
+                            post(lambda: setLock(NUM_LOCK_MASK, wasOn))
+
+                        core.callLater(20, waitAndRestore)
+
+                    return wasOn, restoreX11
+        except Exception:
+            pass
+        try:
+            currentOn = bool(winUser.getKeyState(vkCode) & 1)
+            return (not currentOn if reached else currentOn), None
+        except Exception:
+            return False, None
 
 
 
